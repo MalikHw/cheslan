@@ -1,4 +1,7 @@
-use chacha20poly1305::{aead::{Aead, KeyInit}, ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::{
+    aead::{Aead, KeyInit},
+    ChaCha20Poly1305, Key, Nonce,
+};
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use sha2::Sha256;
@@ -14,6 +17,10 @@ pub const ENC_FLAG: u32 = 0x8000_0000;
 const SALT: &[u8] = b"cheslan-room-pin-v1";
 const ROUNDS: u32 = 60_000;
 
+const TAG_LEN: usize = 32;
+
+const HEX_MAX: usize = TAG_LEN * 2;
+
 pub fn room_key(pin: &str) -> RoomKey {
     let mut out = [0u8; 32];
     pbkdf2::pbkdf2_hmac::<Sha256>(pin.as_bytes(), SALT, ROUNDS, &mut out);
@@ -22,7 +29,8 @@ pub fn room_key(pin: &str) -> RoomKey {
 
 pub fn valid_pin(pin: &str) -> bool {
     let n = pin.chars().count();
-    (crate::protocol::PIN_MIN..=crate::protocol::PIN_MAX).contains(&n) && pin.chars().all(|c| !c.is_control())
+    (crate::protocol::PIN_MIN..=crate::protocol::PIN_MAX).contains(&n)
+        && pin.chars().all(|c| !c.is_control())
 }
 
 pub fn new_nonce() -> String {
@@ -31,7 +39,13 @@ pub fn new_nonce() -> String {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(b.len() * 2);
+    for &x in b {
+        s.push(HEX[(x >> 4) as usize] as char);
+        s.push(HEX[(x & 0x0f) as usize] as char);
+    }
+    s
 }
 
 fn mac(rk: &RoomKey, label: &str, ns: &str, nc: &str) -> HmacSha256 {
@@ -49,7 +63,7 @@ pub fn proof(rk: &RoomKey, ns: &str, nc: &str) -> String {
 }
 
 pub fn proof_ok(rk: &RoomKey, ns: &str, nc: &str, given: &str) -> bool {
-    // constant time compare through the Mac API
+    // `verify_slice` is constant-time; a wrong-length input just fails
     let Some(raw) = unhex(given) else { return false };
     mac(rk, "proof", ns, nc).verify_slice(&raw).is_ok()
 }
@@ -61,12 +75,16 @@ pub fn session_key(rk: &RoomKey, ns: &str, nc: &str) -> [u8; 32] {
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 || s.len() > 128 || !s.is_ascii() {
+    if s.len() % 2 != 0 || s.len() > HEX_MAX || !s.is_ascii() {
         return None;
     }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }
 
+#[derive(Default)]
 struct State {
     key: Option<[u8; 32]>,
     tx_on: bool,
@@ -76,8 +94,7 @@ struct State {
     nonce: Option<String>,
 }
 
-// perconnection crypto state shared by the reader and the writer task
-// `role` is 0 for the side that dialled and 1 for the side that accepted (keeps nonces apart)
+// per-connection crypto state shared by the reader and the writer task
 pub struct Crypto {
     role: u8,
     st: Mutex<State>,
@@ -85,7 +102,11 @@ pub struct Crypto {
 
 impl Crypto {
     pub fn new(role: u8) -> Arc<Crypto> {
-        Arc::new(Crypto { role, st: Mutex::new(State { key: None, tx_on: false, rx_required: false, tx_ctr: 0, rx_ctr: 0, nonce: None }) })
+        debug_assert!(role <= 1, "role must be 0 or 1");
+        Arc::new(Crypto {
+            role,
+            st: Mutex::new(State::default()),
+        })
     }
 
     pub fn is_secure(&self) -> bool {
@@ -127,14 +148,18 @@ impl Crypto {
         let key = s.key?;
         let n = Self::nonce_for(self.role, s.tx_ctr);
         s.tx_ctr += 1;
-        ChaCha20Poly1305::new(Key::from_slice(&key)).encrypt(Nonce::from_slice(&n), plain).ok()
+        ChaCha20Poly1305::new(Key::from_slice(&key))
+            .encrypt(Nonce::from_slice(&n), plain)
+            .ok()
     }
 
     pub fn open(&self, ct: &[u8]) -> Result<Vec<u8>, ()> {
         let mut s = self.st.lock().unwrap();
         let key = s.key.ok_or(())?;
         let n = Self::nonce_for(1 - self.role, s.rx_ctr);
-        let out = ChaCha20Poly1305::new(Key::from_slice(&key)).decrypt(Nonce::from_slice(&n), ct).map_err(|_| ())?;
+        let out = ChaCha20Poly1305::new(Key::from_slice(&key))
+            .decrypt(Nonce::from_slice(&n), ct)
+            .map_err(|_| ())?;
         s.rx_ctr += 1;
         Ok(out)
     }
