@@ -9,6 +9,7 @@
 </div>
 
 ---
+Made for Mipmap program (Hackclub)
 ## What is it
 ChesLan is a LAN-based chess game. Open it on two devices on the same Wi-Fi/LAN, pick a player from the list, and play.
 - Automatic discovery of other players on your network, or connect directly by IP
